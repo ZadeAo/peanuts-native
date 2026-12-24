@@ -60,12 +60,15 @@ class Native {
             throw new AssertionError("native enable preceded request release");
         calls++;
     }
+    static void frameGenEngineSet(int engine,int mode) {}
 }
 class Lsfg {
     static boolean on(Context c,String titleId){return c.enabled;}
     static int multiplier(Context c){return 2;}
     static int target(Context c){return 0;}
     static int flow(Context c){return 50;}
+    static int engine(Context c){return 1;}
+    static int fxMode(Context c){return 0;}
 '''+push+'''
 }
 public class DisplayTest {
@@ -277,7 +280,7 @@ public class DisplayTest {
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
-static _Atomic int g_on=-1,g_mult=2,g_target,g_flow=75;
+static _Atomic int g_on=-1,g_mult=2,g_target,g_flow=75,g_engine=-1,g_fx_perf;
 static int initial;
 static const char *environment(const char *key) {return !strcmp(key,"DM_LSFG") ? initial ? "1" : "0" : NULL;}
 #define getenv environment

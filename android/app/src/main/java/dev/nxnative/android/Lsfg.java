@@ -42,6 +42,10 @@ final class Lsfg {
     /** Motion estimation resolution, % of the picture: 50 by default (at 1280x720 on an Adreno 740, 3x at the game's own 33 fps where 100 % was not worth one
      *  generated frame). The old Auto (0) was the full size: read as 100 */
     static int flow(Context c) { int v = prefs(c).getInt("lsfg_flow", 50); return v <= 0 ? 100 : v; }
+    /** Frame generation engine: 1 Frayxel (its shaders are in the app, no file needed), 0 LSFG (the user's Lossless.dll); Frayxel by default */
+    static int engine(Context c) { return prefs(c).getInt("fg_engine", 1); }
+    /** Frayxel's mode: 0 standard (full-resolution optical flow), 1 performance (half-resolution optical flow) */
+    static int fxMode(Context c) { return prefs(c).getInt("fg_fx_mode", 0); }
 
     /** Where the DLL in use came from (for the main screen and the log) */
     static String note = "";
@@ -106,6 +110,8 @@ final class Lsfg {
         env.add("DM_LSFG_MULT=" + multiplier(c));
         env.add("DM_LSFG_TARGET=" + target(c));
         env.add("DM_LSFG_FLOW=" + flow(c));
+        env.add("DM_FG_ENGINE=" + (engine(c) == 0 ? "lsfg" : "frayxel"));   // Frayxel: its shaders are in the app (MIT); LSFG: the user's Lossless.dll
+        env.add("DM_FG_FRAYXEL_PERF=" + (fxMode(c) == 1 ? 1 : 0));
     }
 
     private static RadioGroup choice(Context c, int[] values, int current, String[] labels, java.util.function.IntConsumer pick) {
@@ -126,17 +132,19 @@ final class Lsfg {
      *  switch keeps (the in-game panel), null for Settings'. Returns the status line (null without LSFG in this build) */
     static TextView rows(Context c, LinearLayout box, String status, String titleId, Runnable apply) {
         TextView head = new TextView(c);
-        head.setText("Frame generation (Lossless Scaling, your own Lossless.dll)");
+        head.setText("Frame generation (Frayxel, or Lossless Scaling's LSFG with your own Lossless.dll)");
         head.setPadding(0, 24, 0, 0);
         box.addView(head);
         if (!BuildConfig.NX_LSFG) { TextView t = new TextView(c); t.setText(dev.peanuts.smooth.DevView.panel(c, "Not in this build (built with -PnxLsfg=false)."));   /* PEANUTS: Developer view off: player words */ box.addView(t); return null; }
         // The options only where they apply: everything below the switch only with frame generation on; the frames per game frame only with a fixed rate (with a
-        // target the multiplier follows the target)
-        LinearLayout opts = new LinearLayout(c), fixed = new LinearLayout(c);
+        // target the multiplier follows the target); LSFG's motion resolution only for LSFG, Frayxel's mode only for Frayxel
+        LinearLayout opts = new LinearLayout(c), fixed = new LinearLayout(c), lsfgOnly = new LinearLayout(c), fxOnly = new LinearLayout(c);
         opts.setOrientation(LinearLayout.VERTICAL); fixed.setOrientation(LinearLayout.VERTICAL);
-        Runnable vis = () -> { opts.setVisibility(on(c, titleId) ? View.VISIBLE : View.GONE); fixed.setVisibility(target(c) == 0 ? View.VISIBLE : View.GONE); };
+        lsfgOnly.setOrientation(LinearLayout.VERTICAL); fxOnly.setOrientation(LinearLayout.VERTICAL);
+        Runnable vis = () -> { opts.setVisibility(on(c, titleId) ? View.VISIBLE : View.GONE); fixed.setVisibility(target(c) == 0 ? View.VISIBLE : View.GONE);
+            lsfgOnly.setVisibility(engine(c) == 0 ? View.VISIBLE : View.GONE); fxOnly.setVisibility(engine(c) == 0 ? View.GONE : View.VISIBLE); };
         CheckBox on = new CheckBox(c);
-        on.setText("Frame generation (LSFG)");
+        on.setText("Frame generation");
         on.setChecked(on(c, titleId));
         on.setOnCheckedChangeListener((b, v) -> { on(c, titleId, v); vis.run(); apply.run(); });
         box.addView(on);
@@ -145,17 +153,23 @@ final class Lsfg {
         st.setText(status);
         st.setTextSize(12);
         box.addView(st);
+        TextView le = new TextView(c); le.setText("Engine"); opts.addView(le);
+        opts.addView(choice(c, new int[]{1, 0}, engine(c), new String[]{"Frayxel", "LSFG (your Lossless.dll)"}, v -> { prefs(c).edit().putInt("fg_engine", v).commit(); vis.run(); apply.run(); }));
+        TextView lf = new TextView(c); lf.setText("Frayxel mode"); fxOnly.addView(lf);
+        fxOnly.addView(choice(c, new int[]{0, 1}, fxMode(c), new String[]{"Standard", "Performance"}, v -> { prefs(c).edit().putInt("fg_fx_mode", v).commit(); apply.run(); }));
+        opts.addView(fxOnly);
         TextView l2 = new TextView(c); l2.setText("Target frame rate"); opts.addView(l2);
         opts.addView(choice(c, TARGETS, target(c), new String[]{"Fixed", "60", "90", "120"}, v -> { prefs(c).edit().putInt("lsfg_target", v).commit(); vis.run(); apply.run(); }));
         TextView l1 = new TextView(c); l1.setText("Frames per game frame"); fixed.addView(l1);
         fixed.addView(choice(c, MULTS, multiplier(c), new String[]{"2x", "3x", "4x"}, v -> { prefs(c).edit().putInt("lsfg_mult", v).commit(); apply.run(); }));
         opts.addView(fixed);
-        TextView l3 = new TextView(c); l3.setText("Motion estimation resolution (lower is faster)"); opts.addView(l3);
-        opts.addView(choice(c, FLOWS, flow(c), new String[]{"25%", "50%", "75%", "100%"}, v -> { prefs(c).edit().putInt("lsfg_flow", v).commit(); apply.run(); }));
+        TextView l3 = new TextView(c); l3.setText("Motion estimation resolution (lower is faster)"); lsfgOnly.addView(l3);
+        lsfgOnly.addView(choice(c, FLOWS, flow(c), new String[]{"25%", "50%", "75%", "100%"}, v -> { prefs(c).edit().putInt("lsfg_flow", v).commit(); apply.run(); }));
         TextView mode = new TextView(c);   // Eden ports only the performance shader set (lossless_dll.h PerformanceShader); the quality set would need its own chain
         mode.setText(dev.peanuts.smooth.DevView.panel(c, "Mode: performance (the only shader set Eden's LSFG uses)"));   // PEANUTS: Developer view off: player words
         mode.setTextSize(12);
-        opts.addView(mode);
+        lsfgOnly.addView(mode);
+        opts.addView(lsfgOnly);
         box.addView(opts);
         vis.run();
         return st;
@@ -165,5 +179,6 @@ final class Lsfg {
         boolean enabled = on(c, titleId);
         dev.peanuts.display.RunningDisplayMode.beforeFrameGeneration(c, enabled);   // PEANUTS: release the window request before enabling FG
         Native.frameGenSet(enabled, multiplier(c), target(c), flow(c));
+        Native.frameGenEngineSet(engine(c), fxMode(c));
     }
 }

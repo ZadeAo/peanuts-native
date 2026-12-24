@@ -18,21 +18,42 @@
 #include "lsfg/lsfg.h"
 #include "vka_fg_pace.h"   // PEANUTS(upstream-candidate): closed-loop pacing math
 #endif
+#ifdef NX_FRAYXEL
+#include "frayxel/frayxel_rt_vk.h"   // Frayxel (MIT): its Vulkan realtime stream (dm/gfx/vk_android/frayxel)
+int frayxel_vk_host_bind(VkDevice dev);   // frayxel_glue.c: Frayxel's entry points from the host's own dispatch table
+#endif
 
 static _Atomic int g_on = -1, g_mult = 2, g_target, g_flow = 75, g_state;   // g_state: 0 off, 1 generating, 2 on and not generating, -1 unavailable
+static _Atomic int g_engine = -1, g_fx_perf;   // engine: 0 LSFG, 1 Frayxel; g_fx_perf: Frayxel performance mode
 static char g_reason[256] = "off";
 static pthread_mutex_t g_rmu = PTHREAD_MUTEX_INITIALIZER;
 static void reason(const char *fmt, const char *a) { pthread_mutex_lock(&g_rmu); snprintf(g_reason, sizeof g_reason, fmt, a); pthread_mutex_unlock(&g_rmu); }
 
+// Frayxel needs no file: its shaders are in the app, so it is the default engine; DM_FG_ENGINE=lsfg (or 0) picks Lossless Scaling's LSFG
 static void settings_init(void) {
     int exp = -1;
-    if (atomic_load(&g_on) != -1) return;
     const char *e;
+    if (atomic_load(&g_engine) < 0) {
+        int eng = 1, perf = 0;
+        if ((e = getenv("DM_FG_ENGINE")) && *e) eng = (!strcmp(e, "lsfg") || !strcmp(e, "0")) ? 0 : 1;
+        if ((e = getenv("DM_FG_FRAYXEL_PERF"))) perf = atoi(e) != 0;
+        atomic_store(&g_engine, eng);
+        atomic_store(&g_fx_perf, perf);
+    }
+    if (atomic_load(&g_on) != -1) return;
     if ((e = getenv("DM_LSFG_MULT"))) atomic_store(&g_mult, atoi(e));
     if ((e = getenv("DM_LSFG_TARGET"))) atomic_store(&g_target, atoi(e));
     if ((e = getenv("DM_LSFG_FLOW"))) atomic_store(&g_flow, atoi(e));
     e = getenv("DM_LSFG");
     atomic_compare_exchange_strong(&g_on, &exp, e && atoi(e) ? 1 : 0);
+}
+
+// The engine and its mode while the game runs (the launcher's in-game panel): 0 LSFG, 1 Frayxel; mode 0 standard, 1 performance (Frayxel)
+void nxhost_framegen_engine_set(int engine, int mode) {
+    settings_init();
+    atomic_store(&g_engine, engine == 0 ? 0 : 1);
+    atomic_store(&g_fx_perf, mode ? 1 : 0);
+    VLOG("frame generation: engine %s%s", atomic_load(&g_engine) ? "Frayxel" : "LSFG", atomic_load(&g_engine) && atomic_load(&g_fx_perf) ? " (performance, half-resolution flow)" : "");
 }
 
 // PEANUTS: let window display policy observe initialized requested FG state independently of rendering warm-up.
@@ -67,11 +88,20 @@ static struct {
     int state;                         // 0 not tried, 1 ready (modules loaded), -1 unavailable
     lsfg_modules mods;
     lsfg_chain *chain; VkExtent2D ext; int flow;
+    int ready, engine, perf;           // what the last rebuild made: engine 0 LSFG, 1 Frayxel; Frayxel performance mode
     vka_img *out[LSFG_MAX_GENERATIONS]; VkImageView out_view[LSFG_MAX_GENERATIONS];
-    VkCommandPool pool; struct { VkCommandBuffer cb; VkFence fence; vka_img *held; int submitted; } fr[NFG]; unsigned fi;
+    VkCommandPool pool; struct { VkCommandBuffer cb; VkFence fence; vka_img *held; int submitted, fx; } fr[NFG]; unsigned fi;
     lsfg_pacer pacer; uint64_t count; uint32_t warm_streak; size_t prev_ng;   // PEANUTS(upstream-candidate): prev_ng
     double out_period, longer_since;   // the output period the window's frame rate is set for, and since when a longer one is wanted
 } F;
+#ifdef NX_FRAYXEL
+static struct {
+    int api_ready;
+    FxRtApiVk api;
+    FxRtStreamVk *stream;
+    VkImage in_img; VkDeviceMemory in_mem;   // the RGBA8 picture each game frame is copied into, and read from as history
+} FX;
+#endif
 
 static double mono_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
 static void unavailable(const char *why, const char *a) { F.state = -1; reason(why, a); atomic_store(&g_state, -1); VRED("frame generation unavailable: %s", g_reason); }
@@ -92,23 +122,84 @@ static int device_ok(void) {
     return 1;
 }
 
-static int load(void) {
-    if (F.state) return F.state > 0;
-    if (!device_ok()) return 0;
+#ifdef NX_FRAYXEL
+static void fx_free(void) {
+    if (FX.stream && FX.api.destroy) { FX.api.destroy(FX.stream); FX.stream = NULL; }
+    if (FX.in_mem) { vk.vkFreeMemory(V.dev, FX.in_mem, NULL); FX.in_mem = VK_NULL_HANDLE; }
+    if (FX.in_img) { vk.vkDestroyImage(V.dev, FX.in_img, NULL); FX.in_img = VK_NULL_HANDLE; }
+}
+// The RGBA8 image Frayxel reads each game frame from: sampled and copied into, optimal tiling
+static int fx_in_new(VkExtent2D e) {
+    if (FX.in_img) return 1;
+    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM, .extent = {e.width, e.height, 1},
+        .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+    VkResult r = vk.vkCreateImage(V.dev, &ci, NULL, &FX.in_img);
+    if (r) { FX.in_img = VK_NULL_HANDLE; VRED("frame generation: Frayxel input image %ux%u: %d", e.width, e.height, r); return 0; }
+    VkMemoryRequirements mr = {0}; vk.vkGetImageMemoryRequirements(V.dev, FX.in_img, &mr);
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0)};
+    if (ai.memoryTypeIndex == UINT32_MAX) r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    if (!r) r = vk.vkAllocateMemory(V.dev, &ai, NULL, &FX.in_mem);
+    if (!r) r = vk.vkBindImageMemory(V.dev, FX.in_img, FX.in_mem, 0);
+    if (r) { VRED("frame generation: Frayxel input image memory %ux%u: %d", e.width, e.height, r); fx_free(); return 0; }
+    return 1;
+}
+#endif
+
+static int lsfg_load_state;   // 0 not tried, 1 loaded, -1 failed (its error stays reported)
+static int load(int engine) {
+#ifdef NX_FRAYXEL
+    if (engine == 1) {
+        if (FX.api_ready < 0) return 0;
+        if (!FX.api_ready) {
+            if (!frayxel_vk_host_bind(V.dev)) { FX.api_ready = -1; unavailable("%s", "Frayxel: the Vulkan device lacks an entry point it needs"); return 0; }
+            FxRtApiVk api; memset(&api, 0, sizeof api);
+            api.structSize = sizeof api;   // the SDK checks the caller's table size before filling it
+            int rc = fxGetRealtimeApiVulkan(FXRT_ABI_V2, &api);
+            if (rc != FXRT_OK || !api.getCaps || !api.create || !api.record || !api.submitted || !api.retire || !api.cancel || !api.destroy || !api.queryFormat) {
+                FX.api_ready = -1; unavailable("%s", "Frayxel: the Vulkan realtime API is not in this build"); return 0;
+            }
+            FX.api = api;
+            FxRtCaps caps; memset(&caps, 0, sizeof caps); caps.structSize = sizeof caps;
+            rc = api.getCaps(V.pd, V.dev, V.qf, &caps);
+            if (rc != FXRT_OK || !(caps.flags & FXRT_CAP_FLOW)) {
+                const char *why = api.lastError && api.lastError() && *api.lastError() ? api.lastError() : "the GPU lacks the Vulkan features it needs";
+                char b[200]; snprintf(b, sizeof b, "Frayxel: %s", why); FX.api_ready = -1; unavailable("%s", b); return 0;
+            }
+            VLOG("frame generation: Frayxel ready (Vulkan, flow up to x%u)", caps.maxFlowMultiplier);
+            FX.api_ready = 1;
+        }
+        F.state = 1;
+        return 1;
+    }
+#endif
+    (void)engine;
+    if (lsfg_load_state) return lsfg_load_state > 0;
+    if (!device_ok()) { lsfg_load_state = -1; return 0; }
     const char *path = getenv("DM_LSFG_DLL");
-    if (!path || !*path) { unavailable("%s", "no Lossless.dll (the launcher looks in Documents/Emulation/bios, Switch2 and the app's files; or pick it in the launcher)"); return 0; }
+    if (!path || !*path) { lsfg_load_state = -1; unavailable("%s", "no Lossless.dll (the launcher looks in Documents/Emulation/bios, Switch2 and the app's files; or pick it in the launcher)"); return 0; }
     uint64_t t0 = now_ns();
     int r = lsfg_dll_load(path, &F.mods);
-    if (r) { char b[200]; snprintf(b, sizeof b, "%s: %s", path, lsfg_status_name(r)); unavailable("%s", b); return 0; }
+    if (r) { char b[200]; snprintf(b, sizeof b, "%s: %s", path, lsfg_status_name(r)); lsfg_load_state = -1; unavailable("%s", b); return 0; }
     VLOG("frame generation: %d shaders from %s (%.1f ms)", F.mods.n, path, (now_ns() - t0) / 1e6);
-    F.state = 1;
+    lsfg_load_state = 1; F.state = 1;
     return 1;
 }
 
 static void teardown(void) {
-    if (!F.chain && !F.out[0]) return;
+    if (!F.chain && !F.out[0]
+#ifdef NX_FRAYXEL
+        && !FX.stream && !FX.in_img
+#endif
+    ) { F.ready = 0; return; }
     vka_queue_idle();   // (a CPU wait: a gate holding the queue opens, vka_dev.c)
     for (int i = 0; i < NFG; i++) if (F.fr[i].held) { vka_tex_drop(F.fr[i].held); F.fr[i].held = NULL; }
+#ifdef NX_FRAYXEL
+    if (F.fr[0].fx || F.fr[1].fx || F.fr[2].fx) {   // retire the pending slots of the stream (the queue is idle, so their fences are signalled)
+        for (int i = 0; i < NFG; i++) if (F.fr[i].fx) { FX.api.retire(FX.stream, (uint32_t)i); F.fr[i].fx = 0; }
+    }
+    fx_free();
+#endif
     lsfg_chain_free(F.chain); F.chain = NULL;
     for (int i = 0; i < LSFG_MAX_GENERATIONS; i++) {
         if (F.out_view[i]) vk.vkDestroyImageView(V.dev, F.out_view[i], NULL);
@@ -117,6 +208,7 @@ static void teardown(void) {
         F.out[i] = NULL;
     }
     lsfg_pacer_reset(&F.pacer); F.count = 0; F.warm_streak = 0; F.prev_ng = 0; F.out_period = 0; F.longer_since = 0;   // PEANUTS(upstream-candidate)
+    F.ready = 0; F.engine = -1;
 }
 
 // An output as a vka_img, so the present shows it as it shows the window texture (blit or the rotated copy) and keeps it alive while it reads it
@@ -166,13 +258,39 @@ static int rebuild_now(VkExtent2D e, int flow);
 // ran out during the chain's 327 ms and banned its event for the rest of the run
 static int rebuild(VkExtent2D e, int flow) { vka_gate_host_stall(1); int ok = rebuild_now(e, flow); vka_gate_host_stall(0); return ok; }
 static int rebuild_now(VkExtent2D e, int flow) {
+    int eng = atomic_load(&g_engine) == 0 ? 0 : 1, perf = atomic_load(&g_fx_perf) ? 1 : 0;
     teardown();
     VkImage imgs[LSFG_MAX_GENERATIONS];
     for (int i = 0; i < LSFG_MAX_GENERATIONS; i++) { if (!(F.out[i] = out_new(e, i, &F.out_view[i]))) { teardown(); return 0; } imgs[i] = F.out[i]->img; }
+    F.ext = e; F.flow = flow; F.engine = eng; F.perf = perf;
+#ifdef NX_FRAYXEL
+    if (eng == 1) {
+        if (!FX.api_ready || !FX.api.create) { teardown(); return 0; }
+        FxRtConfig cfg; memset(&cfg, 0, sizeof cfg);
+        cfg.structSize = sizeof cfg; cfg.algorithm = FXRT_FLOW; cfg.shaderVariant = perf ? FXRT_PERFORMANCE : FXRT_STANDARD;
+        cfg.options = perf ? FXRT_HALF_FLOW : 0; cfg.lumaMode = FX_LUMA_FLOAT16;
+        uint64_t t0 = now_ns();
+        int rc = FX.api.create(V.pd, V.dev, V.qf, &cfg, 0, &FX.stream);
+        if (rc != FXRT_OK || !FX.stream) {
+            VRED("frame generation: Frayxel stream: %d %s", rc, FX.api.lastError ? FX.api.lastError() : "");
+            FX.stream = NULL; teardown(); return 0;
+        }
+        uint32_t fl = 0; rc = FX.api.queryFormat(FX.stream, VK_FORMAT_R8G8B8A8_UNORM, &fl);
+        if (rc != FXRT_OK || (fl & (FX_FORMAT_INPUT | FX_FORMAT_OUTPUT)) != (FX_FORMAT_INPUT | FX_FORMAT_OUTPUT)) {
+            VRED("frame generation: Frayxel does not take RGBA8 (%d, flags %#x)", rc, fl); teardown(); return 0;
+        }
+        if (!fx_in_new(e)) { teardown(); return 0; }
+        F.ready = 1;
+        VLOG("frame generation: Frayxel %s stream for %ux%u made in %.1f ms", perf ? "performance" : "standard", e.width, e.height, (now_ns() - t0) / 1e6);
+        return 1;
+    }
+#else
+    (void)perf;
+#endif
     uint64_t t0 = now_ns();
     F.chain = lsfg_chain_new(&F.mods, e, flow ? flow / 100.0f : 1.0f, imgs, F.out_view);
     if (!F.chain) { teardown(); return 0; }
-    F.ext = e; F.flow = flow;
+    F.ready = 1;
     VLOG("frame generation: chain for %ux%u made in %.1f ms", e.width, e.height, (now_ns() - t0) / 1e6);
     return 1;
 }
@@ -244,13 +362,14 @@ int vka_fg_frame(uint64_t serial, const int *crop, double period, uint64_t fence
     *hold = 0; *out_period = 0;
     if (vka_hung()) return 0;
     int on = atomic_load(&g_on) > 0, mult = atomic_load(&g_mult), target = atomic_load(&g_target), flow = atomic_load(&g_flow);
+    int eng = atomic_load(&g_engine) == 0 ? 0 : 1, perf = atomic_load(&g_fx_perf) ? 1 : 0;
     if (!on) {
-        if (F.chain) { teardown(); VLOG("frame generation off"); }
+        if (F.ready || F.chain) { teardown(); VLOG("frame generation off"); }
         if (F.state >= 0) { atomic_store(&g_state, 0); reason("%s", "off"); }
         vka_fps_fg(F.state < 0 ? -1 : 0, 1);
         return 0;
     }
-    if (!load()) { vka_fps_fg(-1, 1); return 0; }
+    if (!load(eng)) { vka_fps_fg(-1, 1); return 0; }
     // The game's frame period is never shorter than the host's frame limit allows (hle_fpslock.c): a game that asks for interval 1 (16.7 ms) but is held to 30 fps has two
     // refreshes of a 60 Hz panel a frame, room for one generated frame, and its output rate is 60, not 120. Donkey Kong Bananza's presents ride the host's tick
     // (DM_PRESENT_INTERVAL=display, 8.3 ms at 120 Hz) whatever its limit
@@ -284,7 +403,7 @@ int vka_fg_frame(uint64_t serial, const int *crop, double period, uint64_t fence
     if (wv) { static int told; if (!told++) VLOG("frame generation: window texture serial %llu (NVN format %#x, VkFormat %d) shares an image of VkFormat %d (owner serial %llu): copied in its own format",
                                                 (unsigned long long)serial, format, wv, im->f.vk, (unsigned long long)im->serial); }
     VkExtent2D e = {(uint32_t)cw, (uint32_t)ch};
-    if (!F.chain || F.ext.width != e.width || F.ext.height != e.height || F.flow != flow) {
+    if (!F.ready || F.ext.width != e.width || F.ext.height != e.height || F.engine != eng || (eng == 0 ? F.flow != flow : F.perf != perf)) {
         if (!rebuild(e, flow)) { vka_tex_drop(im); unavailable("%s", "the frame generation chain could not be made (see the [RED] lines)"); vka_fps_fg(-1, 1); return 0; }
     }
     F.pacer.decoupled = &nxhost_fps_decoupled && nxhost_fps_decoupled();   // the game's speed follows its measured rate (hle_fpslock.c sead_rate), not only held by the limiter
@@ -319,31 +438,83 @@ int vka_fg_frame(uint64_t serial, const int *crop, double period, uint64_t fence
             vka_tex_drop(im); F.count = count; F.warm_streak = 0; F.pacer.issued = 0; F.prev_ng = 0;
             return 0;
         }
+#ifdef NX_FRAYXEL
+        if (F.fr[k].fx) {   // the slot's submission is done: retire it in the Frayxel stream before its fence is reset and the slot rebound
+            int rr = FX.api.retire(FX.stream, k);
+            F.fr[k].fx = 0;
+            if (rr != FXRT_OK) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("frame generation: Frayxel retire: %d %s", rr, FX.api.lastError ? FX.api.lastError() : ""); }
+        }
+#endif
     }
     if (F.fr[k].held) { vka_tex_drop(F.fr[k].held); F.fr[k].held = NULL; }
     vk.vkResetFences(V.dev, 1, &F.fr[k].fence);
     VkCommandBuffer cb = F.fr[k].cb; vk.vkResetCommandBuffer(cb, 0);
+#ifdef NX_FRAYXEL
+    int fx_pending = 0;
+#endif
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     vk.vkBeginCommandBuffer(cb, &bi);
     vka_barrier(cb);   // the replay's writes to the window texture, and the presents still reading the outputs (earlier submissions)
+    VkImage fg_dst = VK_NULL_HANDLE; VkImageLayout fg_dst_layout = VK_IMAGE_LAYOUT_GENERAL;
+#ifdef NX_FRAYXEL
+    if (eng == 1) { fg_dst = FX.in_img; fg_dst_layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; vka_img_barrier(cb, fg_dst, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, fg_dst_layout); }
+#endif
+    if (eng == 0) fg_dst = lsfg_chain_input(F.chain, count);
     if (wv) {   // the same rectangle as the blit (1:1, no flip), without the read in the image's format
         VkImageCopy c = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {cx, cy, 0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {(uint32_t)cw, (uint32_t)ch, 1}};
-        vk.vkCmdCopyImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, lsfg_chain_input(F.chain, count), VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+        vk.vkCmdCopyImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, fg_dst, fg_dst_layout, 1, &c);
     } else {
         VkImageBlit b = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{cx, cy, 0}, {cx + cw, cy + ch, 1}}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {cw, ch, 1}}};
-        vk.vkCmdBlitImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, lsfg_chain_input(F.chain, count), VK_IMAGE_LAYOUT_GENERAL, 1, &b, VK_FILTER_NEAREST);
+        vk.vkCmdBlitImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, fg_dst, fg_dst_layout, 1, &b, VK_FILTER_NEAREST);
     }
-    if (warm) lsfg_chain_shared(F.chain, cb, count);
-    for (size_t g = 0; g < ng; g++) lsfg_chain_generate(F.chain, cb, count, ng, g);
+#ifdef NX_FRAYXEL
+    if (eng == 1) {
+        vka_img_barrier(cb, FX.in_img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        for (size_t g = 0; g < ng; g++) vka_img_barrier(cb, F.out[g]->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+        FxRtInputVk fin; memset(&fin, 0, sizeof fin);
+        fin.structSize = sizeof fin; fin.multiplier = ng ? (uint32_t)ng + 1 : 2; fin.outputMask = ng ? (1u << ng) - 1 : 0;
+        fin.frameId = count; fin.timestampNs = 0; fin.slot = k; fin.width = e.width; fin.height = e.height; fin.format = VK_FORMAT_R8G8B8A8_UNORM;
+        fin.commands = cb; fin.current = FX.in_img;
+        for (size_t g = 0; g < ng; g++) fin.outputs[g] = F.out[g]->img;
+        FxRtResult fres; memset(&fres, 0, sizeof fres);
+        fres.structSize = sizeof fres;   // record checks the result struct's size before writing it
+        int rr = FX.api.record(FX.stream, &fin, &fres);
+        if (rr == FXRT_OK || rr == FXRT_WARMUP || rr == FXRT_HISTORY_ONLY) {
+            fx_pending = 1;
+            if (rr != FXRT_OK || fres.validMask == 0) ng = 0;   // first frame / history only: the stream has the frame, no generated ones yet
+        } else {
+            static _Atomic int nr; if (atomic_fetch_add(&nr, 1) < 8) VRED("frame generation: Frayxel record: %d %s", rr, FX.api.lastError ? FX.api.lastError() : "");
+            ng = 0;
+        }
+    }
+#endif
+    if (eng == 0) {
+        if (warm) lsfg_chain_shared(F.chain, cb, count);
+        for (size_t g = 0; g < ng; g++) lsfg_chain_generate(F.chain, cb, count, ng, g);
+    }
     vka_barrier(cb);   // the outputs for the presents after this
     vk.vkEndCommandBuffer(cb);
     VkPipelineStageFlags st = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     VkTimelineSemaphoreSubmitInfo ti = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, .waitSemaphoreValueCount = 1, .pWaitSemaphoreValues = &fence};
     VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &ti, .waitSemaphoreCount = fence ? 1 : 0, .pWaitSemaphores = &V.tl, .pWaitDstStageMask = &st,
                        .commandBufferCount = 1, .pCommandBuffers = &cb};
+#ifdef NX_FRAYXEL
+    F.fr[k].fx = 0;
+#endif
     pthread_mutex_lock(&V.qmu); VkResult r = vk.vkQueueSubmit(V.q, 1, &si, F.fr[k].fence); pthread_mutex_unlock(&V.qmu);
     F.fr[k].submitted = r == VK_SUCCESS;   // teardown can release the held image without changing the fence
     F.fr[k].held = im;   // the window texture stays alive until this submission is done
+#ifdef NX_FRAYXEL
+    if (fx_pending) {
+        if (r == VK_SUCCESS) {
+            int sr = FX.api.submitted(FX.stream, k, F.fr[k].fence);
+            if (sr == FXRT_OK) F.fr[k].fx = 1;
+            else { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("frame generation: Frayxel submitted: %d %s", sr, FX.api.lastError ? FX.api.lastError() : ""); }
+        } else {
+            FX.api.cancel(FX.stream, k);   // the recording was never submitted
+        }
+    }
+#endif
     if (r == VK_ERROR_DEVICE_LOST) { vka_device_lost("a frame generation submission"); return 0; }
     if (r) {
         static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("frame generation submission %d", r);
@@ -353,7 +524,7 @@ int vka_fg_frame(uint64_t serial, const int *crop, double period, uint64_t fence
     }
     { static int last, left; int d = VKA_ENV("DM_LSFG_DUMP", 0);   // (see fg_dump)
       if (d != last) { last = d; left = d > 0 ? d : 0; }
-      if (left > 0 && ng) { left--; fg_dump(k, count, ng); } }
+      if (left > 0 && ng) { left--; if (eng == 0) fg_dump(k, count, ng); } }
     for (size_t g = 0; g < ng; g++) gen[g] = F.out[g];
     F.prev_ng = ng;   // PEANUTS(upstream-candidate)
     double interval = po.interval;

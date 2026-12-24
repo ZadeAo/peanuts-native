@@ -10,6 +10,11 @@ whole under the GNU General Public License, version 3 or later ([COPYING](../dm/
 complete source (this repository at the commit in the build tag). The MIT files keep their MIT license on their own; the rest of nxnative (the Mac and iPhone
 builds) stays MIT. `./gradlew apk -PnxLsfg=false` builds an APK without LSFG; it is still GPL-3.0-or-later as a whole when it carries the on-device packer, whose translator is GPL too (below).
 
+**Frayxel frame generation is MIT.** Frayxel (FXFG) by shiquc ([Frayxel-Frame-Generation](https://github.com/shiquc/Frayxel-Frame-Generation)) is used under the MIT
+License, "Copyright (c) 2026 shiquc", with its permission notice in [`dm/gfx/vk_android/frayxel/LICENSE`](../dm/gfx/vk_android/frayxel/LICENSE): its Vulkan realtime
+runtime and the SPIR-V kernels compiled from its HLSL (`dm/gfx/vk_android/frayxel`) are linked into `libnxhost.so` as the default frame generation engine. Frayxel's
+shaders are part of its source, not of any game.
+
 **The shader translator is GPL-3.0-or-later as a whole.** It translates Switch 2 task and mesh programs with
 [`InstEmitAmpereMesh.cs`](../dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Instructions/InstEmitAmpereMesh.cs), ported from
 [switch2mac](https://github.com/azmasm/switch2mac)'s `nx2_lower` (from [Eglantine](https://github.com/djihads80/eglantine)), GPL-3.0-or-later
