@@ -33,11 +33,12 @@ template <class T> bool fits(const T *p) {
 }
 
 inline int32_t configure(const FxRtConfig *c, Variants &v) {
-    if (!fits(c) || c->shaderVariant > FXRT_PERFORMANCE || c->algorithm > FXRT_MODEL_2X)
+    if (!fits(c) || c->shaderVariant > FXRT_BALANCED || c->algorithm > FXRT_MODEL_2X)
         return fail(FXRT_INVALID, "Invalid realtime configuration");
     constexpr U hdr = FXRT_SCRGB | FXRT_HDR10_PQ;
     if ((c->options & hdr) == hdr) return fail(FXRT_INVALID, "Select only one HDR encoding");
     if (c->algorithm != FXRT_FLOW || c->lumaMode ||
+        (c->shaderVariant == FXRT_BALANCED && (c->options & FXRT_HALF_FLOW)) ||
         (c->options & ~(FXRT_HALF_FLOW | FXRT_WIDE_MOTION | FXRT_TIMING | hdr)))
         return fail(FXRT_UNSUPPORTED, "Unsupported native stream configuration");
     if (c->weights || c->weightCount) return fail(FXRT_INVALID, "Flow takes no weights");
@@ -45,6 +46,8 @@ inline int32_t configure(const FxRtConfig *c, Variants &v) {
          !!(c->options & FXRT_WIDE_MOTION)};
     if (c->options & FXRT_SCRGB) v.color = FX_COLOR_SCRGB;
     if (c->options & FXRT_HDR10_PQ) v.color = FX_COLOR_HDR10_PQ;
+    v.compactLuma = v.color == FX_COLOR_SDR &&
+                    (c->shaderVariant == FXRT_BALANCED || (v.performance && v.half));
     return FXRT_OK;
 }
 
@@ -126,7 +129,9 @@ template <class S> struct Api {
         return recordBatch(s, &batch, out, times);
     }
 
-    static int32_t recordBatch(S *s, const Input *in, FxRtResult *out, const float *times) try {
+    template<class... ViewFormats>
+    static int32_t recordBatch(S *s, const Input *in, FxRtResult *out, const float *times,
+                               ViewFormats... formats) try {
         if (!fits(out)) return fail(FXRT_INVALID, "Expected FxRtResult");
         *out = {sizeof(*out)};
         if (!s || !fits(in) || !in->commands || !in->current || in->slot >= FXRT_SLOT_COUNT ||
@@ -143,7 +148,7 @@ template <class S> struct Api {
                 if (dst == in->outputs[k]) return fail(FXRT_INVALID, "Aliased outputs");
         }
         auto &gpu = s->gpu;
-        Image desc = gpu.validate(*in);
+        Image desc = gpu.validate(*in, formats...);
         auto snapshot = s->history;
         bool resize = !snapshot || snapshot->desc.w != desc.w || snapshot->desc.h != desc.h ||
                       snapshot->desc.format != desc.format;

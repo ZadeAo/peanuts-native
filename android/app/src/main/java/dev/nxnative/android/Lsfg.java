@@ -44,8 +44,9 @@ final class Lsfg {
     static int flow(Context c) { int v = prefs(c).getInt("lsfg_flow", 50); return v <= 0 ? 100 : v; }
     /** Frame generation engine: 1 Frayxel (its shaders are in the app, no file needed), 0 LSFG (the user's Lossless.dll); Frayxel by default */
     static int engine(Context c) { return prefs(c).getInt("fg_engine", 1); }
-    /** Frayxel's mode: 0 standard (full-resolution optical flow), 1 performance (half-resolution optical flow) */
-    static int fxMode(Context c) { return prefs(c).getInt("fg_fx_mode", 0); }
+    /** Frayxel's synthesis mode: 0 standard (full-resolution optical flow, FP16 luma), 1 performance (half-resolution flow; Frayxel 0.8 UNORM8 fine luma),
+     *  2 balanced (full-resolution flow with the UNORM8 fine luma levels; falls back to standard where R8G8_UNORM is unavailable). Stored value 1 stays performance */
+    static int fxMode(Context c) { int v = prefs(c).getInt("fg_fx_mode", 0); return v == 1 ? 1 : v == 2 ? 2 : 0; }
 
     /** Where the DLL in use came from (for the main screen and the log) */
     static String note = "";
@@ -111,7 +112,7 @@ final class Lsfg {
         env.add("DM_LSFG_TARGET=" + target(c));
         env.add("DM_LSFG_FLOW=" + flow(c));
         env.add("DM_FG_ENGINE=" + (engine(c) == 0 ? "lsfg" : "frayxel"));   // Frayxel: its shaders are in the app (MIT); LSFG: the user's Lossless.dll
-        env.add("DM_FG_FRAYXEL_PERF=" + (fxMode(c) == 1 ? 1 : 0));
+        env.add("DM_FG_FRAYXEL_PERF=" + fxMode(c));   // Frayxel's mode: 0 standard, 1 performance, 2 balanced (vka_framegen.c)
     }
 
     private static RadioGroup choice(Context c, int[] values, int current, String[] labels, java.util.function.IntConsumer pick) {
@@ -156,7 +157,7 @@ final class Lsfg {
         TextView le = new TextView(c); le.setText("Engine"); opts.addView(le);
         opts.addView(choice(c, new int[]{1, 0}, engine(c), new String[]{"Frayxel", "LSFG (your Lossless.dll)"}, v -> { prefs(c).edit().putInt("fg_engine", v).commit(); vis.run(); apply.run(); }));
         TextView lf = new TextView(c); lf.setText("Frayxel mode"); fxOnly.addView(lf);
-        fxOnly.addView(choice(c, new int[]{0, 1}, fxMode(c), new String[]{"Standard", "Performance"}, v -> { prefs(c).edit().putInt("fg_fx_mode", v).commit(); apply.run(); }));
+        fxOnly.addView(choice(c, new int[]{0, 2, 1}, fxMode(c), new String[]{"Standard", "Balanced", "Performance"}, v -> { prefs(c).edit().putInt("fg_fx_mode", v).commit(); apply.run(); }));
         opts.addView(fxOnly);
         TextView l2 = new TextView(c); l2.setText("Target frame rate"); opts.addView(l2);
         opts.addView(choice(c, TARGETS, target(c), new String[]{"Fixed", "60", "90", "120"}, v -> { prefs(c).edit().putInt("lsfg_target", v).commit(); vis.run(); apply.run(); }));

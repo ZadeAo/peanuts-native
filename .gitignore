@@ -9,6 +9,9 @@ dm/games/*/cb_extent.tsv
 /coverage.json
 # The packer environment scripts/bananative.command / .bat uses (a local path)
 /.bananative-env
+# build-apk.bat's local toolchain paths (JAVA_HOME / ANDROID_HOME) and the APK it copies out
+/build-apk.local.bat
+/peanuts-native.apk
 
 # Internal notes: kept in the private repository only
 /internal/

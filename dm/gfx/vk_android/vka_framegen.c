@@ -24,7 +24,8 @@ int frayxel_vk_host_bind(VkDevice dev);   // frayxel_glue.c: Frayxel's entry poi
 #endif
 
 static _Atomic int g_on = -1, g_mult = 2, g_target, g_flow = 75, g_state;   // g_state: 0 off, 1 generating, 2 on and not generating, -1 unavailable
-static _Atomic int g_engine = -1, g_fx_perf;   // engine: 0 LSFG, 1 Frayxel; g_fx_perf: Frayxel performance mode
+static _Atomic int g_engine = -1, g_fx_mode;   // engine: 0 LSFG, 1 Frayxel; g_fx_mode: 0 standard, 1 performance, 2 balanced (Frayxel)
+static const char *const fx_mode_names[] = {"standard", "performance", "balanced"};
 static char g_reason[256] = "off";
 static pthread_mutex_t g_rmu = PTHREAD_MUTEX_INITIALIZER;
 static void reason(const char *fmt, const char *a) { pthread_mutex_lock(&g_rmu); snprintf(g_reason, sizeof g_reason, fmt, a); pthread_mutex_unlock(&g_rmu); }
@@ -34,11 +35,11 @@ static void settings_init(void) {
     int exp = -1;
     const char *e;
     if (atomic_load(&g_engine) < 0) {
-        int eng = 1, perf = 0;
+        int eng = 1, mode = 0;
         if ((e = getenv("DM_FG_ENGINE")) && *e) eng = (!strcmp(e, "lsfg") || !strcmp(e, "0")) ? 0 : 1;
-        if ((e = getenv("DM_FG_FRAYXEL_PERF"))) perf = atoi(e) != 0;
+        if ((e = getenv("DM_FG_FRAYXEL_PERF"))) { int v = atoi(e); mode = v == 2 ? 2 : v ? 1 : 0; }   // 0 standard, 1 performance, 2 balanced
         atomic_store(&g_engine, eng);
-        atomic_store(&g_fx_perf, perf);
+        atomic_store(&g_fx_mode, mode);
     }
     if (atomic_load(&g_on) != -1) return;
     if ((e = getenv("DM_LSFG_MULT"))) atomic_store(&g_mult, atoi(e));
@@ -48,12 +49,13 @@ static void settings_init(void) {
     atomic_compare_exchange_strong(&g_on, &exp, e && atoi(e) ? 1 : 0);
 }
 
-// The engine and its mode while the game runs (the launcher's in-game panel): 0 LSFG, 1 Frayxel; mode 0 standard, 1 performance (Frayxel)
+// The engine and its mode while the game runs (the launcher's in-game panel): 0 LSFG, 1 Frayxel; mode 0 standard, 1 performance, 2 balanced (Frayxel)
 void nxhost_framegen_engine_set(int engine, int mode) {
     settings_init();
-    atomic_store(&g_engine, engine == 0 ? 0 : 1);
-    atomic_store(&g_fx_perf, mode ? 1 : 0);
-    VLOG("frame generation: engine %s%s", atomic_load(&g_engine) ? "Frayxel" : "LSFG", atomic_load(&g_engine) && atomic_load(&g_fx_perf) ? " (performance, half-resolution flow)" : "");
+    int eng = engine == 0 ? 0 : 1, m = mode == 1 ? 1 : mode == 2 ? 2 : 0;
+    atomic_store(&g_engine, eng);
+    atomic_store(&g_fx_mode, m);
+    if (eng) VLOG("frame generation: engine Frayxel (%s)", fx_mode_names[m]); else VLOG("frame generation: engine LSFG");
 }
 
 // PEANUTS: let window display policy observe initialized requested FG state independently of rendering warm-up.
@@ -88,7 +90,7 @@ static struct {
     int state;                         // 0 not tried, 1 ready (modules loaded), -1 unavailable
     lsfg_modules mods;
     lsfg_chain *chain; VkExtent2D ext; int flow;
-    int ready, engine, perf;           // what the last rebuild made: engine 0 LSFG, 1 Frayxel; Frayxel performance mode
+    int ready, engine, fx_mode;        // what the last rebuild made: engine 0 LSFG, 1 Frayxel; Frayxel mode 0 standard, 1 performance, 2 balanced
     vka_img *out[LSFG_MAX_GENERATIONS]; VkImageView out_view[LSFG_MAX_GENERATIONS];
     VkCommandPool pool; struct { VkCommandBuffer cb; VkFence fence; vka_img *held; int submitted, fx; } fr[NFG]; unsigned fi;
     lsfg_pacer pacer; uint64_t count; uint32_t warm_streak; size_t prev_ng;   // PEANUTS(upstream-candidate): prev_ng
@@ -97,6 +99,7 @@ static struct {
 #ifdef NX_FRAYXEL
 static struct {
     int api_ready;
+    uint32_t caps_flags;   // FxRtCaps.flags: FXRT_CAP_BALANCED says the device takes the balanced stream (R8G8_UNORM luma)
     FxRtApiVk api;
     FxRtStreamVk *stream;
     VkImage in_img; VkDeviceMemory in_mem;   // the RGBA8 picture each game frame is copied into, and read from as history
@@ -166,7 +169,8 @@ static int load(int engine) {
                 const char *why = api.lastError && api.lastError() && *api.lastError() ? api.lastError() : "the GPU lacks the Vulkan features it needs";
                 char b[200]; snprintf(b, sizeof b, "Frayxel: %s", why); FX.api_ready = -1; unavailable("%s", b); return 0;
             }
-            VLOG("frame generation: Frayxel ready (Vulkan, flow up to x%u)", caps.maxFlowMultiplier);
+            FX.caps_flags = caps.flags;
+            VLOG("frame generation: Frayxel ready (Vulkan, flow up to x%u%s)", caps.maxFlowMultiplier, (caps.flags & FXRT_CAP_BALANCED) ? ", balanced" : "");
             FX.api_ready = 1;
         }
         F.state = 1;
@@ -258,19 +262,34 @@ static int rebuild_now(VkExtent2D e, int flow);
 // ran out during the chain's 327 ms and banned its event for the rest of the run
 static int rebuild(VkExtent2D e, int flow) { vka_gate_host_stall(1); int ok = rebuild_now(e, flow); vka_gate_host_stall(0); return ok; }
 static int rebuild_now(VkExtent2D e, int flow) {
-    int eng = atomic_load(&g_engine) == 0 ? 0 : 1, perf = atomic_load(&g_fx_perf) ? 1 : 0;
+    int eng = atomic_load(&g_engine) == 0 ? 0 : 1, fx_mode = atomic_load(&g_fx_mode);
+    fx_mode = fx_mode == 1 ? 1 : fx_mode == 2 ? 2 : 0;
     teardown();
     VkImage imgs[LSFG_MAX_GENERATIONS];
     for (int i = 0; i < LSFG_MAX_GENERATIONS; i++) { if (!(F.out[i] = out_new(e, i, &F.out_view[i]))) { teardown(); return 0; } imgs[i] = F.out[i]->img; }
-    F.ext = e; F.flow = flow; F.engine = eng; F.perf = perf;
+    F.ext = e; F.flow = flow; F.engine = eng; F.fx_mode = fx_mode;
 #ifdef NX_FRAYXEL
     if (eng == 1) {
         if (!FX.api_ready || !FX.api.create) { teardown(); return 0; }
-        FxRtConfig cfg; memset(&cfg, 0, sizeof cfg);
-        cfg.structSize = sizeof cfg; cfg.algorithm = FXRT_FLOW; cfg.shaderVariant = perf ? FXRT_PERFORMANCE : FXRT_STANDARD;
-        cfg.options = perf ? FXRT_HALF_FLOW : 0; cfg.lumaMode = FX_LUMA_FLOAT16;
+        int mode = fx_mode;
+        if (mode == 2 && !(FX.caps_flags & FXRT_CAP_BALANCED)) {   // balanced needs R8G8_UNORM storage/sampled: fall back to standard (upstream's rule)
+            VLOG("frame generation: Frayxel balanced luma is not supported by this device: standard instead");
+            mode = 0;
+        }
         uint64_t t0 = now_ns();
-        int rc = FX.api.create(V.pd, V.dev, V.qf, &cfg, 0, &FX.stream);
+        int rc;
+        for (;;) {
+            FxRtConfig cfg; memset(&cfg, 0, sizeof cfg);
+            cfg.structSize = sizeof cfg; cfg.algorithm = FXRT_FLOW;
+            cfg.shaderVariant = mode == 1 ? FXRT_PERFORMANCE : mode == 2 ? FXRT_BALANCED : FXRT_STANDARD;
+            cfg.options = mode == 1 ? FXRT_HALF_FLOW : 0; cfg.lumaMode = FX_LUMA_FLOAT16;
+            rc = FX.api.create(V.pd, V.dev, V.qf, &cfg, 0, &FX.stream);
+            if (mode == 2 && (rc == FXRT_INVALID || rc == FXRT_UNSUPPORTED)) {   // an older build answers FXRT_INVALID, a device without R8G8_UNORM FXRT_UNSUPPORTED
+                VLOG("frame generation: Frayxel balanced stream refused (%d): standard instead", rc);
+                FX.stream = NULL; mode = 0; continue;
+            }
+            break;
+        }
         if (rc != FXRT_OK || !FX.stream) {
             VRED("frame generation: Frayxel stream: %d %s", rc, FX.api.lastError ? FX.api.lastError() : "");
             FX.stream = NULL; teardown(); return 0;
@@ -281,11 +300,11 @@ static int rebuild_now(VkExtent2D e, int flow) {
         }
         if (!fx_in_new(e)) { teardown(); return 0; }
         F.ready = 1;
-        VLOG("frame generation: Frayxel %s stream for %ux%u made in %.1f ms", perf ? "performance" : "standard", e.width, e.height, (now_ns() - t0) / 1e6);
+        VLOG("frame generation: Frayxel %s stream for %ux%u made in %.1f ms", fx_mode_names[mode], e.width, e.height, (now_ns() - t0) / 1e6);
         return 1;
     }
 #else
-    (void)perf;
+    (void)fx_mode;
 #endif
     uint64_t t0 = now_ns();
     F.chain = lsfg_chain_new(&F.mods, e, flow ? flow / 100.0f : 1.0f, imgs, F.out_view);
@@ -362,7 +381,8 @@ int vka_fg_frame(uint64_t serial, const int *crop, double period, uint64_t fence
     *hold = 0; *out_period = 0;
     if (vka_hung()) return 0;
     int on = atomic_load(&g_on) > 0, mult = atomic_load(&g_mult), target = atomic_load(&g_target), flow = atomic_load(&g_flow);
-    int eng = atomic_load(&g_engine) == 0 ? 0 : 1, perf = atomic_load(&g_fx_perf) ? 1 : 0;
+    int eng = atomic_load(&g_engine) == 0 ? 0 : 1, fx_mode = atomic_load(&g_fx_mode);
+    fx_mode = fx_mode == 1 ? 1 : fx_mode == 2 ? 2 : 0;
     if (!on) {
         if (F.ready || F.chain) { teardown(); VLOG("frame generation off"); }
         if (F.state >= 0) { atomic_store(&g_state, 0); reason("%s", "off"); }
@@ -403,7 +423,7 @@ int vka_fg_frame(uint64_t serial, const int *crop, double period, uint64_t fence
     if (wv) { static int told; if (!told++) VLOG("frame generation: window texture serial %llu (NVN format %#x, VkFormat %d) shares an image of VkFormat %d (owner serial %llu): copied in its own format",
                                                 (unsigned long long)serial, format, wv, im->f.vk, (unsigned long long)im->serial); }
     VkExtent2D e = {(uint32_t)cw, (uint32_t)ch};
-    if (!F.ready || F.ext.width != e.width || F.ext.height != e.height || F.engine != eng || (eng == 0 ? F.flow != flow : F.perf != perf)) {
+    if (!F.ready || F.ext.width != e.width || F.ext.height != e.height || F.engine != eng || (eng == 0 ? F.flow != flow : F.fx_mode != fx_mode)) {
         if (!rebuild(e, flow)) { vka_tex_drop(im); unavailable("%s", "the frame generation chain could not be made (see the [RED] lines)"); vka_fps_fg(-1, 1); return 0; }
     }
     F.pacer.decoupled = &nxhost_fps_decoupled && nxhost_fps_decoupled();   // the game's speed follows its measured rate (hle_fpslock.c sead_rate), not only held by the limiter

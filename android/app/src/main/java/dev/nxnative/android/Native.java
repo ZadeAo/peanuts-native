@@ -121,7 +121,7 @@ final class Native {
     /** Frame generation's settings for the next frames (nxhost_framegen_set): on, images per game frame 2..4, target rate (0 = fixed), flow scale % (0 = auto). */
     static native void frameGenSet(boolean on, int multiplier, int targetRate, int flowPct);
 
-    /** Frame generation's engine and mode while the game runs: 0 LSFG (Lossless.dll), 1 Frayxel; mode 0 standard, 1 performance (Frayxel). */
+    /** Frame generation's engine and mode while the game runs: 0 LSFG (Lossless.dll), 1 Frayxel; mode 0 standard, 1 performance, 2 balanced (Frayxel). */
     static native void frameGenEngineSet(int engine, int mode);
 
     /** "<state> <reason>": state 0 off, 1 generating, 2 on and not generating, -1 unavailable, -2 not in this host. */
